@@ -2,6 +2,8 @@ package vless
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -21,7 +23,7 @@ func TestRound26VisionInitialHeaderSplitAtEveryByte(t *testing.T) {
 	block = append(block, commandPaddingEnd, 0, 4, 0, 0)
 	block = append(block, "DATA"...)
 
-	for _, maxRead := range []int{1, 2, 5, 16, 20, 21, 22, 24} {
+	for maxRead := 1; maxRead <= 21; maxRead++ {
 		source := &round26VisionSplitConn{Reader: bytes.NewReader(block), maxRead: maxRead}
 		conn := newRound26VisionConn(source, uuid)
 		got := make([]byte, 4)
@@ -31,6 +33,69 @@ func TestRound26VisionInitialHeaderSplitAtEveryByte(t *testing.T) {
 		}
 		if string(got) != "DATA" {
 			t.Fatalf("maxRead=%d: first payload = %q, want DATA", maxRead, got)
+		}
+	}
+}
+
+// A short (<21 bytes) first payload that does not carry a Vision UUID is ordinary
+// non-Vision data. It must be returned even when it is fragmented and then ends in
+// EOF; caching it while looking for a header must not turn EOF into silent data loss.
+func TestRound26VisionShortNonVisionPayloadFlushedOnEOF(t *testing.T) {
+	uuid := [16]byte{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}
+	for _, length := range []int{1, 5, 10, 20} {
+		payload := bytes.Repeat([]byte("x"), length)
+		for _, mode := range []struct {
+			name        string
+			maxRead     int
+			readBufSize int
+		}{
+			{"fragmented", 1, 0},
+			{"fragmented-small-read-buffer", 1, 3},
+			{"single-read", length, 0},
+		} {
+			t.Run(fmt.Sprintf("%d-%s", length, mode.name), func(t *testing.T) {
+				source := &round26VisionSplitConn{Reader: bytes.NewReader(payload), maxRead: mode.maxRead}
+				conn := newRound26VisionConn(source, uuid)
+				got, err := round26ReadAll(conn, mode.readBufSize)
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("length=%d %s: err=%v, want io.EOF", length, mode.name, err)
+				}
+				if !bytes.Equal(got, payload) {
+					t.Fatalf("length=%d %s: payload=%q, want %q", length, mode.name, got, payload)
+				}
+			})
+		}
+	}
+}
+
+func TestRound26VisionShortNonVisionPayloadBeforeReadError(t *testing.T) {
+	uuid := [16]byte{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}
+	payload := []byte("short-payload")
+	readErr := errors.New("round26 read failure")
+	conn := newRound26VisionConn(&round26VisionErrorConn{remaining: payload, err: readErr}, uuid)
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("payload read: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload=%q, want %q", got, payload)
+	}
+	if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, readErr) {
+		t.Fatalf("next Read: n=%d err=%v, want original read error", n, err)
+	}
+}
+
+func round26ReadAll(reader io.Reader, readBufSize int) ([]byte, error) {
+	if readBufSize == 0 {
+		readBufSize = 4096
+	}
+	var result []byte
+	buffer := make([]byte, readBufSize)
+	for {
+		n, err := reader.Read(buffer)
+		result = append(result, buffer[:n]...)
+		if err != nil {
+			return result, err
 		}
 	}
 }
@@ -89,6 +154,27 @@ func (c *round26VisionSplitConn) SetReadDeadline(time.Time) error  { return nil 
 func (c *round26VisionSplitConn) SetWriteDeadline(time.Time) error { return nil }
 
 type round26VisionSplitAddr string
+
+type round26VisionErrorConn struct {
+	remaining []byte
+	err       error
+}
+
+func (c *round26VisionErrorConn) Read(p []byte) (int, error) {
+	if len(c.remaining) > 0 {
+		n := copy(p, c.remaining)
+		c.remaining = c.remaining[n:]
+		return n, nil
+	}
+	return 0, c.err
+}
+func (c *round26VisionErrorConn) Write(p []byte) (int, error)      { return io.Discard.Write(p) }
+func (c *round26VisionErrorConn) Close() error                     { return nil }
+func (c *round26VisionErrorConn) LocalAddr() net.Addr              { return round26VisionSplitAddr("local") }
+func (c *round26VisionErrorConn) RemoteAddr() net.Addr             { return round26VisionSplitAddr("remote") }
+func (c *round26VisionErrorConn) SetDeadline(time.Time) error      { return nil }
+func (c *round26VisionErrorConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *round26VisionErrorConn) SetWriteDeadline(time.Time) error { return nil }
 
 func (a round26VisionSplitAddr) Network() string { return "tcp" }
 func (a round26VisionSplitAddr) String() string  { return string(a) }

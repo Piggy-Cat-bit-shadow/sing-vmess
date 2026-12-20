@@ -59,29 +59,30 @@ type VisionConn struct {
 	netConn      net.Conn
 	logger       logger.Logger
 
-	userUUID               [16]byte
-	isTLS                  bool
-	numberOfPacketToFilter int
-	isTLS12orAbove         bool
-	remainingServerHello   int32
-	cipher                 uint16
-	enableXTLS             bool
-	isPadding              bool
-	directWrite            atomic.Bool
-	readState              atomic.Uint32
-	writeState             atomic.Uint32
-	writeUUID              bool
-	withinPaddingBuffers   bool
-	remainingContent       int
-	remainingPadding       int
-	currentCommand         byte
-	paddingHeader          [5]byte
-	paddingHeaderLen       int
-	initialHeader          [21]byte
-	initialHeaderLen       int
-	initialHeaderDone      bool
-	directRead             bool
-	remainingBuffers       []*buf.Buffer
+	userUUID                [16]byte
+	isTLS                   bool
+	numberOfPacketToFilter  int
+	isTLS12orAbove          bool
+	remainingServerHello    int32
+	cipher                  uint16
+	enableXTLS              bool
+	isPadding               bool
+	directWrite             atomic.Bool
+	readState               atomic.Uint32
+	writeState              atomic.Uint32
+	writeUUID               bool
+	withinPaddingBuffers    bool
+	remainingContent        int
+	remainingPadding        int
+	currentCommand          byte
+	paddingHeader           [5]byte
+	paddingHeaderLen        int
+	initialHeader           [21]byte
+	initialHeaderLen        int
+	initialHeaderDone       bool
+	initialHeaderPendingErr error
+	directRead              bool
+	remainingBuffers        []*buf.Buffer
 }
 
 func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger logger.Logger) (*VisionConn, error) {
@@ -125,6 +126,7 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 func (c *VisionConn) Read(p []byte) (n int, err error) {
 	for {
 		n = 0
+		err = nil
 		for len(c.remainingBuffers) > 0 {
 			newN, _ := c.remainingBuffers[0].Read(p[n:])
 			if c.remainingBuffers[0].IsEmpty() {
@@ -149,6 +151,11 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 		if len(p) == 0 && len(c.remainingBuffers) > 0 {
 			return 0, nil
 		}
+		if c.initialHeaderPendingErr != nil {
+			err = c.initialHeaderPendingErr
+			c.initialHeaderPendingErr = nil
+			return 0, err
+		}
 		if c.directRead {
 			n, err = c.netConn.Read(p)
 			if err == nil {
@@ -161,12 +168,18 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 		if len(p) > xrayChunkSize {
 			n, err = c.Conn.Read(p)
 			if err != nil {
+				if c.flushShortInitialHeader(err) {
+					continue
+				}
 				return
 			}
 			bufferBytes = p[:n]
 		} else {
 			chunkBuffer, err = c.reader.ReadChunk()
 			if err != nil {
+				if c.flushShortInitialHeader(err) {
+					continue
+				}
 				return 0, err
 			}
 			bufferBytes = chunkBuffer.Bytes()
@@ -238,6 +251,26 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 			return
 		}
 	}
+}
+
+// flushShortInitialHeader returns a short first payload that was buffered while waiting for
+// a complete 21-byte Vision header. If the stream ends (or otherwise errors) before the
+// header is complete, those bytes are ordinary non-Vision data, not a partial header to
+// discard: enqueue them ahead of the original read error. The error is returned once by
+// the next Read after the prefix has been delivered.
+func (c *VisionConn) flushShortInitialHeader(readErr error) bool {
+	if c.initialHeaderDone || c.initialHeaderLen == 0 {
+		return false
+	}
+	prefix := append([]byte(nil), c.initialHeader[:c.initialHeaderLen]...)
+	c.initialHeaderDone = true
+	c.initialHeaderLen = 0
+	c.remainingContent = -1
+	c.remainingPadding = -1
+	c.withinPaddingBuffers = false
+	c.remainingBuffers = append(c.remainingBuffers, buf.As(prefix).ToOwned())
+	c.initialHeaderPendingErr = readErr
+	return true
 }
 
 func (c *VisionConn) Write(p []byte) (n int, err error) {
