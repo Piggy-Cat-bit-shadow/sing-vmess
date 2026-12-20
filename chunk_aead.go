@@ -15,6 +15,7 @@ type AEADReader struct {
 	cipher     cipher.AEAD
 	nonce      []byte
 	nonceCount uint16
+	exhausted  bool
 }
 
 func NewAEADReader(upstream io.Reader, cipher cipher.AEAD, nonce []byte) *AEADReader {
@@ -40,7 +41,16 @@ func (r *AEADReader) Read(p []byte) (n int, err error) {
 	if err != nil {
 		return
 	}
+	if r.exhausted {
+		// The next record would reuse nonce 0. Do not decrypt it. Only a clean upstream
+		// read error (io.EOF) above can still end the stream normally after the 65536th
+		// AEAD operation; here the peer sent a wrapped record we refuse to open.
+		return 0, ErrAEADNonceExhausted
+	}
 	binary.BigEndian.PutUint16(r.nonce, r.nonceCount)
+	if r.nonceCount == ^uint16(0) {
+		r.exhausted = true
+	}
 	r.nonceCount += 1
 	_, err = r.cipher.Open(p[:0], r.nonce, p[:n], nil)
 	if err != nil {
@@ -55,7 +65,15 @@ func (r *AEADReader) ReadBuffer(buffer *buf.Buffer) error {
 	if err != nil {
 		return err
 	}
+	if r.exhausted {
+		// As in Read: preserve the upstream EOF/error path and never Open the wrapped
+		// record once the 16-bit nonce space has no unused values left.
+		return ErrAEADNonceExhausted
+	}
 	binary.BigEndian.PutUint16(r.nonce, r.nonceCount)
+	if r.nonceCount == ^uint16(0) {
+		r.exhausted = true
+	}
 	r.nonceCount += 1
 	_, err = r.cipher.Open(buffer.Index(0), r.nonce, buffer.Bytes(), nil)
 	if err != nil {
@@ -74,6 +92,7 @@ type AEADWriter struct {
 	cipher     cipher.AEAD
 	nonce      []byte
 	nonceCount uint16
+	exhausted  bool
 }
 
 func NewAEADWriter(upstream io.Writer, cipher cipher.AEAD, nonce []byte) *AEADWriter {
@@ -113,7 +132,14 @@ func (w *AEADWriter) Write(p []byte) (n int, err error) {
 }
 
 func (w *AEADWriter) WriteBuffer(buffer *buf.Buffer) error {
+	if w.exhausted {
+		buffer.Release()
+		return ErrAEADNonceExhausted
+	}
 	binary.BigEndian.PutUint16(w.nonce, w.nonceCount)
+	if w.nonceCount == ^uint16(0) {
+		w.exhausted = true
+	}
 	w.nonceCount += 1
 	w.cipher.Seal(buffer.Index(0), w.nonce, buffer.Bytes(), nil)
 	buffer.Extend(CipherOverhead)

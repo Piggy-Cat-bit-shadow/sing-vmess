@@ -77,6 +77,9 @@ type VisionConn struct {
 	currentCommand         byte
 	paddingHeader          [5]byte
 	paddingHeaderLen       int
+	initialHeader          [21]byte
+	initialHeaderLen       int
+	initialHeaderDone      bool
 	directRead             bool
 	remainingBuffers       []*buf.Buffer
 }
@@ -408,12 +411,45 @@ func (c *VisionConn) padding(buffer *buf.Buffer, command byte, isTLS bool) *buf.
 
 func (c *VisionConn) unPadding(buffer []byte) []*buf.Buffer {
 	var bufferIndex int
-	if c.remainingContent == -1 && c.remainingPadding == -1 {
-		if len(buffer) >= 21 && bytes.Equal(c.userUUID[:], buffer[:16]) {
-			bufferIndex = 16
-			c.remainingContent = 0
-			c.remainingPadding = 0
-			c.currentCommand = 0
+	if !c.initialHeaderDone {
+		if c.initialHeaderLen == 0 && len(buffer) >= 21 {
+			if !bytes.Equal(c.userUUID[:], buffer[:16]) {
+				c.initialHeaderDone = true
+				return []*buf.Buffer{buf.As(buffer).ToOwned()}
+			}
+			c.initialHeaderDone = true
+			c.currentCommand = buffer[16]
+			c.remainingContent = int(buffer[17])<<8 | int(buffer[18])
+			c.remainingPadding = int(buffer[19])<<8 | int(buffer[20])
+			buffer = buffer[21:]
+		} else {
+			take := 21 - c.initialHeaderLen
+			if take > len(buffer) {
+				take = len(buffer)
+			}
+			copy(c.initialHeader[c.initialHeaderLen:], buffer[:take])
+			c.initialHeaderLen += take
+			buffer = buffer[take:]
+			if c.initialHeaderLen < 21 {
+				c.currentCommand = commandPaddingContinue
+				c.remainingContent = 0
+				c.remainingPadding = 0
+				return nil
+			}
+			c.initialHeaderLen = 0
+			if !bytes.Equal(c.userUUID[:], c.initialHeader[:16]) {
+				c.initialHeaderDone = true
+				c.remainingContent = -1
+				c.remainingPadding = -1
+				raw := make([]byte, 0, len(c.initialHeader)+len(buffer))
+				raw = append(raw, c.initialHeader[:]...)
+				raw = append(raw, buffer...)
+				return []*buf.Buffer{buf.As(raw).ToOwned()}
+			}
+			c.initialHeaderDone = true
+			c.currentCommand = c.initialHeader[16]
+			c.remainingContent = int(c.initialHeader[17])<<8 | int(c.initialHeader[18])
+			c.remainingPadding = int(c.initialHeader[19])<<8 | int(c.initialHeader[20])
 		}
 	}
 	if c.remainingContent == -1 && c.remainingPadding == -1 {

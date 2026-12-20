@@ -180,12 +180,9 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 	defer requestBuffer.Release()
 
 	if !s.disableHeaderProtect {
-		n, err := requestBuffer.ReadOnceFrom(conn)
+		_, err := requestBuffer.ReadAtLeastFrom(conn, minHeaderLen)
 		if err != nil {
 			return err
-		}
-		if n < minHeaderLen {
-			return ErrBadHeader
 		}
 	} else {
 		_, err := requestBuffer.ReadAtLeastFrom(conn, minHeaderLen)

@@ -21,6 +21,7 @@ type AEADChunkReader struct {
 	globalPadding sha3.ShakeHash
 	nonce         []byte
 	nonceCount    uint16
+	exhausted     bool
 }
 
 func NewAEADChunkReader(upstream io.Reader, cipher cipher.AEAD, nonce []byte, globalPadding sha3.ShakeHash) *AEADChunkReader {
@@ -50,7 +51,16 @@ func (r *AEADChunkReader) Read(p []byte) (n int, err error) {
 	if err != nil {
 		return
 	}
+	if r.exhausted {
+		// The next record would reuse nonce 0. Its length header was already read above,
+		// so a clean EOF (no bytes) still returns io.EOF. Here bytes exist: refuse to
+		// decrypt them and report the nonce space exhaustion instead of EOF or plaintext.
+		return 0, ErrAEADNonceExhausted
+	}
 	binary.BigEndian.PutUint16(r.nonce, r.nonceCount)
+	if r.nonceCount == ^uint16(0) {
+		r.exhausted = true
+	}
 	r.nonceCount += 1
 	_, err = r.cipher.Open(p[:0], r.nonce, p[:2+CipherOverhead], nil)
 	if err != nil {
@@ -99,6 +109,7 @@ type AEADChunkWriter struct {
 	globalPadding sha3.ShakeHash
 	nonce         []byte
 	nonceCount    uint16
+	exhausted     bool
 }
 
 func NewAEADChunkWriter(upstream io.Writer, cipher cipher.AEAD, nonce []byte, globalPadding sha3.ShakeHash) *AEADChunkWriter {
@@ -129,6 +140,10 @@ func (w *AEADChunkWriter) WriteBuffer(buffer *buf.Buffer) error {
 		buffer.Release()
 		return nil
 	}
+	if w.exhausted {
+		buffer.Release()
+		return ErrAEADNonceExhausted
+	}
 	dataLength := uint16(buffer.Len())
 	var paddingLen uint16
 	if w.globalPadding != nil {
@@ -141,6 +156,9 @@ func (w *AEADChunkWriter) WriteBuffer(buffer *buf.Buffer) error {
 	lengthBuffer := buffer.ExtendHeader(2 + CipherOverhead)
 	binary.BigEndian.PutUint16(lengthBuffer, dataLength)
 	binary.BigEndian.PutUint16(w.nonce, w.nonceCount)
+	if w.nonceCount == ^uint16(0) {
+		w.exhausted = true
+	}
 	w.nonceCount += 1
 	w.cipher.Seal(lengthBuffer[:0], w.nonce, lengthBuffer[:2], nil)
 	if paddingLen > 0 {

@@ -94,6 +94,7 @@ type TimeFunc = func() time.Time
 var (
 	ErrUnsupportedSecurityType = E.New("vmess: unsupported security type")
 	ErrInvalidChecksum         = E.New("vmess: invalid chunk checksum")
+	ErrAEADNonceExhausted      = E.New("vmess: AEAD chunk nonce space exhausted")
 )
 
 var AddressSerializer = M.NewSerializer(
