@@ -85,6 +85,40 @@ func TestRound26VisionShortNonVisionPayloadBeforeReadError(t *testing.T) {
 	}
 }
 
+// With a read buffer larger than xrayChunkSize the Vision Read loop uses Conn.Read
+// directly. If the second Conn.Read returns both data and EOF while an initialHeader
+// prefix is cached, the bytes returned with that EOF must be queued after the cached
+// prefix before the error is surfaced.
+func TestRound26VisionShortPayloadBigReadEOFDoesNotDropTail(t *testing.T) {
+	uuid := [16]byte{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}
+	cases := []struct {
+		first  string
+		second string
+	}{
+		{"ab", "cdefghij"},
+		{"a", "bcde"},
+		{"0123456789", "abcdefghij"},
+		{"0123456789", "abcdefghijk"},
+	}
+	for _, testCase := range cases {
+		payload := append([]byte(testCase.first), []byte(testCase.second)...)
+		t.Run(fmt.Sprintf("%d-bytes", len(payload)), func(t *testing.T) {
+			source := &round26VisionTwoReadEOFConn{
+				first:  []byte(testCase.first),
+				second: []byte(testCase.second),
+			}
+			conn := newRound26VisionConn(source, uuid)
+			got, err := round26ReadAll(conn, 9000) // > xrayChunkSize (8192): direct Conn.Read path
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("err=%v, want io.EOF", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("payload=%q, want %q", got, payload)
+			}
+		})
+	}
+}
+
 func round26ReadAll(reader io.Reader, readBufSize int) ([]byte, error) {
 	if readBufSize == 0 {
 		readBufSize = 4096
@@ -159,6 +193,32 @@ type round26VisionErrorConn struct {
 	remaining []byte
 	err       error
 }
+
+type round26VisionTwoReadEOFConn struct {
+	first  []byte
+	second []byte
+	stage  int
+}
+
+func (c *round26VisionTwoReadEOFConn) Read(p []byte) (int, error) {
+	switch c.stage {
+	case 0:
+		c.stage++
+		return copy(p, c.first), nil
+	case 1:
+		c.stage++
+		return copy(p, c.second), io.EOF
+	default:
+		return 0, io.EOF
+	}
+}
+func (c *round26VisionTwoReadEOFConn) Write(p []byte) (int, error)      { return io.Discard.Write(p) }
+func (c *round26VisionTwoReadEOFConn) Close() error                     { return nil }
+func (c *round26VisionTwoReadEOFConn) LocalAddr() net.Addr              { return round26VisionSplitAddr("local") }
+func (c *round26VisionTwoReadEOFConn) RemoteAddr() net.Addr             { return round26VisionSplitAddr("remote") }
+func (c *round26VisionTwoReadEOFConn) SetDeadline(time.Time) error      { return nil }
+func (c *round26VisionTwoReadEOFConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *round26VisionTwoReadEOFConn) SetWriteDeadline(time.Time) error { return nil }
 
 func (c *round26VisionErrorConn) Read(p []byte) (int, error) {
 	if len(c.remaining) > 0 {

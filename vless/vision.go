@@ -168,10 +168,26 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 		if len(p) > xrayChunkSize {
 			n, err = c.Conn.Read(p)
 			if err != nil {
-				if c.flushShortInitialHeader(err) {
+				if n > 0 && !c.initialHeaderDone && c.initialHeaderLen > 0 {
+					if c.initialHeaderLen+n < len(c.initialHeader) {
+						// Still shorter than a Vision header: both the cached prefix and the bytes
+						// this Read returned with err belong to the ordinary short payload. Queue
+						// them in order; flushShortInitialHeader records err for the next Read.
+						if c.flushShortInitialHeader(err) {
+							c.remainingBuffers = append(c.remainingBuffers,
+								buf.As(append([]byte(nil), p[:n]...)).ToOwned())
+							continue
+						}
+					} else {
+						// The bytes returned together with err can complete a Vision header.
+						// Process them through the normal path first and return err afterwards.
+						c.initialHeaderPendingErr = err
+					}
+				} else if c.flushShortInitialHeader(err) {
 					continue
+				} else {
+					return
 				}
-				return
 			}
 			bufferBytes = p[:n]
 		} else {
