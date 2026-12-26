@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -19,6 +20,9 @@ type MuxConnWrapper struct {
 	destination    M.Socksaddr
 	requestWritten bool
 	remaining      int
+	readEnded      bool
+	closeOnce      sync.Once
+	closeErr       error
 }
 
 func NewMuxConnWrapper(conn net.Conn, destination M.Socksaddr) *MuxConnWrapper {
@@ -30,6 +34,9 @@ func NewMuxConnWrapper(conn net.Conn, destination M.Socksaddr) *MuxConnWrapper {
 }
 
 func (c *MuxConnWrapper) Read(p []byte) (n int, err error) {
+	if c.readEnded {
+		return 0, io.EOF
+	}
 	for c.remaining == 0 {
 		var header [6]byte
 		_, err = io.ReadFull(c.Conn, header[:])
@@ -44,6 +51,8 @@ func (c *MuxConnWrapper) Read(p []byte) (n int, err error) {
 			return 0, E.New("unexpected frame new")
 		case StatusKeep, StatusKeepAlive:
 		case StatusEnd:
+			c.readEnded = true
+			_ = c.Close()
 			return 0, io.EOF
 		default:
 			return 0, E.New("unexpected frame: ", status)
@@ -71,6 +80,13 @@ func (c *MuxConnWrapper) Read(p []byte) (n int, err error) {
 	n, err = c.Conn.Read(p)
 	c.remaining -= n
 	return
+}
+
+func (c *MuxConnWrapper) Close() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.Conn.Close()
+	})
+	return c.closeErr
 }
 
 func (c *MuxConnWrapper) Write(p []byte) (n int, err error) {
