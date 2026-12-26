@@ -21,11 +21,28 @@ type MuxConnWrapper struct {
 	destination    M.Socksaddr
 	requestWritten bool
 	remaining      int
-	readEnded      bool
-	readErr        error
-	closeOnce      sync.Once
-	closeErr       error
+	// Read framing is resumable across deadline timeouts. A partial ReadFull
+	// (or discard) may have consumed bytes before returning the timeout; the
+	// next caller retry must continue at that offset rather than treat the
+	// remainder of the old frame header as the start of a new frame.
+	readState        uint8
+	header           [6]byte
+	headerRead       int
+	frameOption      byte
+	discardRemaining int
+	lengthBuf        [2]byte
+	lengthRead       int
+	readEnded        bool
+	readErr          error
+	closeOnce        sync.Once
+	closeErr         error
 }
+
+const (
+	muxReadHeader uint8 = iota
+	muxReadDiscard
+	muxReadLength
+)
 
 func NewMuxConnWrapper(conn net.Conn, destination M.Socksaddr) *MuxConnWrapper {
 	return &MuxConnWrapper{
@@ -39,53 +56,79 @@ func (c *MuxConnWrapper) Read(p []byte) (n int, err error) {
 	if c.readEnded {
 		return 0, c.readErr
 	}
-	for c.remaining == 0 {
-		var header [6]byte
-		_, err = io.ReadFull(c.Conn, header[:])
-		if err != nil {
-			return 0, c.readFailure(err)
+	for {
+		if c.remaining > 0 {
+			if len(p) > c.remaining {
+				p = p[:c.remaining]
+			}
+			n, err = c.Conn.Read(p)
+			c.remaining -= n
+			if err != nil {
+				return n, c.readFailure(err)
+			}
+			return n, nil
 		}
-		length := binary.BigEndian.Uint16(header[:2])
-		status := header[4]
-		option := header[5]
-		switch status {
-		case StatusNew:
-			return 0, c.finishRead(E.New("unexpected frame new"))
-		case StatusKeep, StatusKeepAlive:
-		case StatusEnd:
-			if option&OptionError == OptionError {
+		switch c.readState {
+		case muxReadHeader:
+			n, err = io.ReadFull(c.Conn, c.header[c.headerRead:])
+			c.headerRead += n
+			if err != nil {
+				return 0, c.readFailure(err)
+			}
+			length := binary.BigEndian.Uint16(c.header[:2])
+			status := c.header[4]
+			c.frameOption = c.header[5]
+			c.headerRead = 0
+			switch status {
+			case StatusNew:
+				return 0, c.finishRead(E.New("unexpected frame new"))
+			case StatusKeep, StatusKeepAlive:
+			case StatusEnd:
+				if c.frameOption&OptionError == OptionError {
+					return 0, c.finishRead(E.Cause(net.ErrClosed, "remote closed"))
+				}
+				return 0, c.finishRead(io.EOF)
+			default:
+				return 0, c.finishRead(E.New("unexpected frame: ", status))
+			}
+			c.discardRemaining = int(length) - 4
+			c.readState = muxReadDiscard
+		case muxReadDiscard:
+			var scratch [256]byte
+			for c.discardRemaining > 0 {
+				size := c.discardRemaining
+				if size > len(scratch) {
+					size = len(scratch)
+				}
+				n, err = c.Conn.Read(scratch[:size])
+				c.discardRemaining -= n
+				if err != nil {
+					return 0, c.readFailure(err)
+				}
+			}
+			if c.frameOption&OptionError == OptionError {
 				return 0, c.finishRead(E.Cause(net.ErrClosed, "remote closed"))
 			}
-			return 0, c.finishRead(io.EOF)
-		default:
-			return 0, c.finishRead(E.New("unexpected frame: ", status))
-		}
-		if length > 4 {
-			_, err = io.CopyN(io.Discard, c.Conn, int64(length-4))
+			if c.frameOption&OptionData == OptionData {
+				c.lengthRead = 0
+				c.readState = muxReadLength
+				continue
+			}
+			c.readState = muxReadHeader
+		case muxReadLength:
+			n, err = io.ReadFull(c.Conn, c.lengthBuf[c.lengthRead:])
+			c.lengthRead += n
 			if err != nil {
 				return 0, c.readFailure(err)
 			}
-		}
-		if option&OptionError == OptionError {
-			return 0, c.finishRead(E.Cause(net.ErrClosed, "remote closed"))
-		}
-		if option&OptionData == OptionData {
-			_, err = io.ReadFull(c.Conn, header[:2])
-			if err != nil {
-				return 0, c.readFailure(err)
+			c.remaining = int(binary.BigEndian.Uint16(c.lengthBuf[:]))
+			c.lengthRead = 0
+			c.readState = muxReadHeader
+			if c.remaining == 0 {
+				continue
 			}
-			c.remaining = int(binary.BigEndian.Uint16(header[:2]))
 		}
 	}
-	if len(p) > c.remaining {
-		p = p[:c.remaining]
-	}
-	n, err = c.Conn.Read(p)
-	c.remaining -= n
-	if err != nil {
-		return n, c.readFailure(err)
-	}
-	return
 }
 
 // finishRead latches the first terminal read result and releases the transport
